@@ -1,0 +1,202 @@
+name: Code Reviewer
+
+# The organization's AI review bot (a Claude Managed Agents team, billed to the org's API credits).
+# Review logic, prompts and scripts live in the private <org>/claude-code-reviewer repository;
+# this file only wires up the triggers. Mention @dataspace-code-reviewer in a PR comment to talk to it
+# (`@dataspace-code-reviewer help` lists commands).
+#
+# Needs, per repository (GitHub Free: org secrets don't reach private repos):
+#   secrets  CLAUDE_API_KEY (key for CLAUDE_BASE_URL), CLAUDE_BOT_PRIVATE_KEY
+#   vars     CLAUDE_BASE_URL, CLAUDE_BOT_APP_ID, CLAUDE_BOT_HANDLE
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: ["**"]
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Review mode
+        type: choice
+        options: [FULL_AUDIT, INCREMENTAL]
+        default: FULL_AUDIT
+
+concurrency:
+  group: >-
+    claude-${{ github.event.comment.id && format('chat-{0}', github.event.comment.id)
+    || (github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id))
+    || format('review-{0}', github.event.pull_request.number || github.ref) }}
+  # A newer push replaces an older review of the same PR/branch; chats and manual audits never cancel.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+
+permissions:
+  contents: read
+
+jobs:
+  # 👀 on a mention, so the developer sees the bot picked it up.
+  ack:
+    if: >-
+      github.event.comment &&
+      github.event.comment.user.type != 'Bot' &&
+      contains(github.event.comment.body, vars.CLAUDE_BOT_HANDLE || '@claude-review') &&
+      (github.event_name == 'pull_request_review_comment' || github.event.issue.pull_request) &&
+      contains('OWNER,MEMBER,COLLABORATOR', github.event.comment.author_association)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - id: app
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ vars.CLAUDE_BOT_APP_ID }}
+          private-key: ${{ secrets.CLAUDE_BOT_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-pull-requests: write
+          permission-issues: write
+      - env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          KIND: ${{ github.event_name == 'pull_request_review_comment' && 'pulls/comments' || 'issues/comments' }}
+        run: >-
+          gh api -X POST "repos/${{ github.repository }}/$KIND/${{ github.event.comment.id }}/reactions"
+          -f content=eyes --silent
+
+  review:
+    # Comment events: a mention by a maintainer, on a PR, never from a bot (no loops).
+    # PR events: skip drafts and forks (forks get no secrets).
+    if: >-
+      (github.event.comment &&
+       github.event.comment.user.type != 'Bot' &&
+       contains(github.event.comment.body, vars.CLAUDE_BOT_HANDLE || '@claude-review') &&
+       (github.event_name == 'pull_request_review_comment' || github.event.issue.pull_request) &&
+       contains('OWNER,MEMBER,COLLABORATOR', github.event.comment.author_association)) ||
+      (github.event_name == 'pull_request' && github.event.pull_request.draft == false &&
+       github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'push' && vars.CLAUDE_REVIEW_ON_PUSH != 'false') ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    # Private repos spend the org's free Actions minutes; public repos don't.
+    timeout-minutes: ${{ (github.event.repository.private && inputs.mode != 'FULL_AUDIT') && 35 || 240 }}
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    outputs:
+      reviewed: ${{ steps.review.outputs.reviewed }}
+    steps:
+      # Read-only app token, limited to this repository and the bot's scripts repository.
+      - id: app
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ vars.CLAUDE_BOT_APP_ID }}
+          private-key: ${{ secrets.CLAUDE_BOT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }},claude-code-reviewer
+          permission-contents: read
+          permission-pull-requests: read
+          permission-issues: read
+      - uses: actions/checkout@v4          # the repository under review (default branch / event ref)
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app.outputs.token }}
+          persist-credentials: false       # the reviewer can read .git/config; keep tokens out of it
+      - uses: actions/checkout@v4          # the bot's own scripts, from the central repo
+        with:
+          repository: ${{ github.repository_owner }}/claude-code-reviewer
+          ref: main
+          token: ${{ steps.app.outputs.token }}
+          path: .reviewer
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            managed-agents
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: |
+          # bubblewrap + socat: Claude Code's Bash sandbox (required while the API key is scrubbed)
+          sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap socat
+          command -v socat bwrap
+          sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0 || true   # Ubuntu 24.04 blocks bwrap otherwise
+          pip install --quiet pyyaml "anthropic>=2.20.0"
+          npm install --global --silent @anthropic-ai/claude-code
+      - name: Run Claude
+        id: review
+        env:
+          # claude-code (default): Claude Code on this runner, against CLAUDE_BASE_URL.
+          # managed-agents: Anthropic-hosted Managed Agents (needs the official API).
+          REVIEW_BACKEND: ${{ vars.CLAUDE_REVIEW_BACKEND || 'claude-code' }}
+          ANTHROPIC_BASE_URL: ${{ vars.CLAUDE_BASE_URL }}
+          CLAUDE_API_KEY: ${{ secrets.CLAUDE_API_KEY }}
+          CLAUDE_REVIEW_MODEL: ${{ vars.CLAUDE_REVIEW_MODEL }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_WORKSPACE_ID: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
+          REVIEW_REPO_TOKEN: ${{ steps.app.outputs.token }}
+          GITHUB_TOKEN: ${{ steps.app.outputs.token }}
+          BOT_HANDLE: ${{ vars.CLAUDE_BOT_HANDLE || '@claude-review' }}
+          REVIEW_MODE: ${{ inputs.mode || 'INCREMENTAL' }}
+          INCREMENTAL_BUDGET_CENTS: ${{ vars.CLAUDE_REVIEW_INCREMENTAL_BUDGET_CENTS || '1000' }}
+          FULL_AUDIT_BUDGET_CENTS: ${{ vars.CLAUDE_REVIEW_FULL_AUDIT_BUDGET_CENTS || '10000' }}
+          CHAT_BUDGET_CENTS: ${{ vars.CLAUDE_REVIEW_CHAT_BUDGET_CENTS || '300' }}
+          REVIEW_ON_PUSH: ${{ vars.CLAUDE_REVIEW_ON_PUSH || 'true' }}
+          CLAUDE_WORKSPACE: ${{ vars.ANTHROPIC_WORKSPACE_ID || 'default' }}
+          # Soft limit: the reviewer is told to wrap up by then; 6 minutes later it is stopped.
+          REVIEW_MAX_MINUTES: >-
+            ${{ vars.CLAUDE_REVIEW_MAX_MINUTES || (inputs.mode == 'FULL_AUDIT' && '200')
+            || (github.event.repository.private && '20') || '60' }}
+        run: python .reviewer/.github/scripts/claude_review.py run --out review-output
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.review.outputs.reviewed == 'true'
+        with:
+          name: claude-review
+          path: review-output/
+          retention-days: 30
+
+  publish:
+    needs: review
+    if: needs.review.outputs.reviewed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      security-events: write   # optional SARIF upload (GITHUB_TOKEN)
+    steps:
+      # Posts as the bot (its own name and avatar).
+      - id: app
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ vars.CLAUDE_BOT_APP_ID }}
+          private-key: ${{ secrets.CLAUDE_BOT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }},claude-code-reviewer
+          permission-contents: write        # commit comments on pushes
+          permission-pull-requests: write
+          permission-issues: write
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/claude-code-reviewer
+          ref: main
+          token: ${{ steps.app.outputs.token }}
+          path: .reviewer
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@v4
+        with:
+          name: claude-review
+          path: review-output
+      - name: Publish
+        env:
+          GITHUB_TOKEN: ${{ steps.app.outputs.token }}
+          BOT_HANDLE: ${{ vars.CLAUDE_BOT_HANDLE || '@claude-review' }}
+          REQUEST_CHANGES_ON: ${{ vars.CLAUDE_REVIEW_REQUEST_CHANGES_ON || '' }}
+        run: python3 .reviewer/.github/scripts/claude_review.py publish --out review-output
+      - name: Upload security SARIF
+        if: vars.CLAUDE_REVIEW_UPLOAD_SARIF == 'true' && hashFiles('review-output/security/*.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: review-output/security
+          category: claude-security-review
